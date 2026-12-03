@@ -753,33 +753,43 @@ static void draw(void) {
 // --- History -----------------------------------------------------------------
 
 // The last 25 launches (most recent first), kept under XDG_STATE_HOME so Up
-// and Down recall them across openings.
-static char history[HISTORY_MAX][sizeof query];
+// and Down recall them across openings. Apps also save their desktop id so
+// two entries sharing a display name stay distinct and recall the exact app.
+struct history_entry {
+  char text[sizeof query];
+  char app_id[256];
+};
+static struct history_entry history[HISTORY_MAX];
 static int history_count;
 static int history_index = -1;  // -1 when editing live input
 static char history_draft[sizeof query];
+
+static void mkdir_p(const char *path, mode_t mode) {
+  char buf[PATH_MAX];
+  snprintf(buf, sizeof buf, "%s", path);
+  for (char *p = buf + 1; *p; p++) {
+    if (*p == '/') {
+      *p = '\0';
+      mkdir(buf, mode);
+      *p = '/';
+    }
+  }
+  mkdir(buf, mode);
+}
 
 static bool history_path(char *out, size_t size, bool create_dirs) {
   const char *state = getenv("XDG_STATE_HOME");
   char dir[PATH_MAX];
   if (state && state[0]) {
-    if (create_dirs)
-      mkdir(state, 0755);
     snprintf(dir, sizeof dir, "%s/omarchy", state);
   } else {
     const char *home = getenv("HOME");
     if (!home || !home[0])
       return false;
-    if (create_dirs) {
-      snprintf(dir, sizeof dir, "%s/.local", home);
-      mkdir(dir, 0755);
-      snprintf(dir, sizeof dir, "%s/.local/state", home);
-      mkdir(dir, 0755);
-    }
     snprintf(dir, sizeof dir, "%s/.local/state/omarchy", home);
   }
   if (create_dirs)
-    mkdir(dir, 0755);
+    mkdir_p(dir, 0755);
   snprintf(out, size, "%s/tiny-launcher-history", dir);
   return true;
 }
@@ -795,34 +805,53 @@ static void read_history(void) {
     line[strcspn(line, "\r")] = '\0';
     if (!line[0])
       continue;
-    snprintf(history[history_count++], sizeof history[0], "%s", line);
+    struct history_entry *e = &history[history_count];
+    *e = (struct history_entry){0};
+    if (strncmp(line, "a\t", 2) == 0) {
+      char *id = line + 2;
+      char *name = strchr(id, '\t');
+      if (!name || !name[1])
+        continue;
+      *name++ = '\0';
+      snprintf(e->app_id, sizeof e->app_id, "%s", id);
+      snprintf(e->text, sizeof e->text, "%s", name);
+    } else if (strncmp(line, "c\t", 2) == 0) {
+      if (!line[2])
+        continue;
+      snprintf(e->text, sizeof e->text, "%s", line + 2);
+    } else {
+      snprintf(e->text, sizeof e->text, "%s", line);
+    }
+    history_count++;
   }
   free(text);
 }
 
-static void record_history(const char *raw) {
+static void record_history(const char *raw, const char *app_id) {
   if (!raw)
     return;
-  char entry[sizeof query];
-  snprintf(entry, sizeof entry, "%s", raw);
-  size_t len = strlen(entry);
-  while (len > 0 && entry[len - 1] == ' ')
-    entry[--len] = '\0';
-  if (!entry[0])
+  struct history_entry entry = {0};
+  snprintf(entry.text, sizeof entry.text, "%s", raw);
+  size_t len = strlen(entry.text);
+  while (len > 0 && entry.text[len - 1] == ' ')
+    entry.text[--len] = '\0';
+  if (!entry.text[0])
     return;
+  if (app_id && app_id[0])
+    snprintf(entry.app_id, sizeof entry.app_id, "%s", app_id);
 
-  // Move an existing entry to the front instead of duplicating it.
+  // Move an existing identical entry to the front instead of duplicating it.
   int existing = -1;
   for (int i = 0; i < history_count; i++) {
-    if (strcmp(history[i], entry) == 0) {
+    if (strcmp(history[i].app_id, entry.app_id) == 0 && strcmp(history[i].text, entry.text) == 0) {
       existing = i;
       break;
     }
   }
   int move_count = existing >= 0 ? existing : (history_count < HISTORY_MAX ? history_count : HISTORY_MAX - 1);
   for (int i = move_count; i > 0; i--)
-    memcpy(history[i], history[i - 1], sizeof history[0]);
-  memcpy(history[0], entry, sizeof history[0]);
+    history[i] = history[i - 1];
+  history[0] = entry;
   if (existing < 0 && history_count < HISTORY_MAX)
     history_count++;
 
@@ -830,15 +859,41 @@ static void record_history(const char *raw) {
   if (!history_path(path, sizeof path, true))
     return;
   snprintf(tmp, sizeof tmp, "%s.tmp.%ld", path, (long)getpid());
-  FILE *f = fopen(tmp, "w");
-  if (!f)
+  int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+  if (fd < 0)
     return;
-  for (int i = 0; i < history_count; i++)
-    fprintf(f, "%s\n", history[i]);
+  FILE *f = fdopen(fd, "w");
+  if (!f) {
+    close(fd);
+    unlink(tmp);
+    return;
+  }
+  for (int i = 0; i < history_count; i++) {
+    if (history[i].app_id[0])
+      fprintf(f, "a\t%s\t%s\n", history[i].app_id, history[i].text);
+    else
+      fprintf(f, "c\t%s\n", history[i].text);
+  }
   if (fclose(f) == 0)
     rename(tmp, path);
   else
     unlink(tmp);
+}
+
+static void apply_history_entry(const struct history_entry *e) {
+  snprintf(query, sizeof query, "%s", e->text);
+  find_matches();
+  if (e->app_id[0]) {
+    for (int i = 0; i < match_count; i++) {
+      if (!matches[i]->word && matches[i]->id && strcmp(matches[i]->id, e->app_id) == 0) {
+        selected = i;
+        if (i > 0)
+          stepped = true;
+        break;
+      }
+    }
+  }
+  draw();
 }
 
 static void step_history(bool older) {
@@ -850,21 +905,17 @@ static void step_history(bool older) {
 
   if (older) {
     for (int i = history_index + 1; i < history_count; i++) {
-      if (!prefix || strncasecmp(history[i], history_draft, prefix) == 0) {
+      if (!prefix || strncasecmp(history[i].text, history_draft, prefix) == 0) {
         history_index = i;
-        snprintf(query, sizeof query, "%s", history[i]);
-        find_matches();
-        draw();
+        apply_history_entry(&history[i]);
         return;
       }
     }
   } else if (history_index >= 0) {
     for (int i = history_index - 1; i >= 0; i--) {
-      if (!prefix || strncasecmp(history[i], history_draft, prefix) == 0) {
+      if (!prefix || strncasecmp(history[i].text, history_draft, prefix) == 0) {
         history_index = i;
-        snprintf(query, sizeof query, "%s", history[i]);
-        find_matches();
-        draw();
+        apply_history_entry(&history[i]);
         return;
       }
     }
@@ -915,10 +966,10 @@ static void press(uint32_t key) {
     if (command || (match_count && matches[selected]->word)) {
       if (picking())
         complete(false);
-      record_history(query);
+      record_history(query, NULL);
       run_command();
     } else if (match_count) {
-      record_history(matches[selected]->name);
+      record_history(matches[selected]->name, matches[selected]->id);
       launch(matches[selected]);
     } else {
       return;
