@@ -30,6 +30,7 @@
 #include <strings.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/timerfd.h>
 #include <sys/un.h>
 #include <sys/wait.h>
@@ -48,6 +49,7 @@
 #define LOGO_SLOT 27
 #define LABEL_MARGIN 8.5
 #define MATCH_GAP 24  // between the input and the matches, and between matches
+#define HISTORY_MAX 25
 
 #define LOGO 0xe900
 
@@ -748,6 +750,131 @@ static void draw(void) {
   wl_surface_commit(surface);
 }
 
+// --- History -----------------------------------------------------------------
+
+// The last 25 launches (most recent first), kept under XDG_STATE_HOME so Up
+// and Down recall them across openings.
+static char history[HISTORY_MAX][sizeof query];
+static int history_count;
+static int history_index = -1;  // -1 when editing live input
+static char history_draft[sizeof query];
+
+static bool history_path(char *out, size_t size, bool create_dirs) {
+  const char *state = getenv("XDG_STATE_HOME");
+  char dir[PATH_MAX];
+  if (state && state[0]) {
+    if (create_dirs)
+      mkdir(state, 0755);
+    snprintf(dir, sizeof dir, "%s/omarchy", state);
+  } else {
+    const char *home = getenv("HOME");
+    if (!home || !home[0])
+      return false;
+    if (create_dirs) {
+      snprintf(dir, sizeof dir, "%s/.local", home);
+      mkdir(dir, 0755);
+      snprintf(dir, sizeof dir, "%s/.local/state", home);
+      mkdir(dir, 0755);
+    }
+    snprintf(dir, sizeof dir, "%s/.local/state/omarchy", home);
+  }
+  if (create_dirs)
+    mkdir(dir, 0755);
+  snprintf(out, size, "%s/tiny-launcher-history", dir);
+  return true;
+}
+
+static void read_history(void) {
+  char path[PATH_MAX];
+  if (!history_path(path, sizeof path, false))
+    return;
+  char *text = read_file(path);
+  if (!text)
+    return;
+  for (char *line = strtok(text, "\n"); line && history_count < HISTORY_MAX; line = strtok(NULL, "\n")) {
+    line[strcspn(line, "\r")] = '\0';
+    if (!line[0])
+      continue;
+    snprintf(history[history_count++], sizeof history[0], "%s", line);
+  }
+  free(text);
+}
+
+static void record_history(const char *raw) {
+  if (!raw)
+    return;
+  char entry[sizeof query];
+  snprintf(entry, sizeof entry, "%s", raw);
+  size_t len = strlen(entry);
+  while (len > 0 && entry[len - 1] == ' ')
+    entry[--len] = '\0';
+  if (!entry[0])
+    return;
+
+  // Move an existing entry to the front instead of duplicating it.
+  int existing = -1;
+  for (int i = 0; i < history_count; i++) {
+    if (strcmp(history[i], entry) == 0) {
+      existing = i;
+      break;
+    }
+  }
+  int move_count = existing >= 0 ? existing : (history_count < HISTORY_MAX ? history_count : HISTORY_MAX - 1);
+  for (int i = move_count; i > 0; i--)
+    memcpy(history[i], history[i - 1], sizeof history[0]);
+  memcpy(history[0], entry, sizeof history[0]);
+  if (existing < 0 && history_count < HISTORY_MAX)
+    history_count++;
+
+  char path[PATH_MAX], tmp[PATH_MAX];
+  if (!history_path(path, sizeof path, true))
+    return;
+  snprintf(tmp, sizeof tmp, "%s.tmp.%ld", path, (long)getpid());
+  FILE *f = fopen(tmp, "w");
+  if (!f)
+    return;
+  for (int i = 0; i < history_count; i++)
+    fprintf(f, "%s\n", history[i]);
+  if (fclose(f) == 0)
+    rename(tmp, path);
+  else
+    unlink(tmp);
+}
+
+static void step_history(bool older) {
+  if (!history_count)
+    return;
+  if (history_index < 0)
+    snprintf(history_draft, sizeof history_draft, "%s", query);
+  size_t prefix = strlen(history_draft);
+
+  if (older) {
+    for (int i = history_index + 1; i < history_count; i++) {
+      if (!prefix || strncasecmp(history[i], history_draft, prefix) == 0) {
+        history_index = i;
+        snprintf(query, sizeof query, "%s", history[i]);
+        find_matches();
+        draw();
+        return;
+      }
+    }
+  } else if (history_index >= 0) {
+    for (int i = history_index - 1; i >= 0; i--) {
+      if (!prefix || strncasecmp(history[i], history_draft, prefix) == 0) {
+        history_index = i;
+        snprintf(query, sizeof query, "%s", history[i]);
+        find_matches();
+        draw();
+        return;
+      }
+    }
+    history_index = -1;
+    snprintf(query, sizeof query, "%s", history_draft);
+    find_matches();
+    draw();
+  }
+}
+
 // --- Keys --------------------------------------------------------------------
 
 static struct xkb_context *xkb;
@@ -788,28 +915,35 @@ static void press(uint32_t key) {
     if (command || (match_count && matches[selected]->word)) {
       if (picking())
         complete(false);
+      record_history(query);
       run_command();
     } else if (match_count) {
+      record_history(matches[selected]->name);
       launch(matches[selected]);
     } else {
       return;
     }
     running = false;
     return;
+  case XKB_KEY_Up:
+    step_history(true);
+    return;
+  case XKB_KEY_Down:
+    step_history(false);
+    return;
   case XKB_KEY_Tab:
     if (!shift) {
+      history_index = -1;
       complete(true);
       draw();
       return;
     }
     // fall through: Shift+Tab steps back
   case XKB_KEY_ISO_Left_Tab:
-  case XKB_KEY_Down:
   case XKB_KEY_Right:
-  case XKB_KEY_Up:
   case XKB_KEY_Left:
     if (match_count) {
-      bool back = sym == XKB_KEY_Up || sym == XKB_KEY_Left || sym == XKB_KEY_ISO_Left_Tab || (sym == XKB_KEY_Tab && shift);
+      bool back = sym == XKB_KEY_Left || sym == XKB_KEY_ISO_Left_Tab || (sym == XKB_KEY_Tab && shift);
       // The first step only shows the selection when none was showing.
       if (picking())
         selected = (selected + (back ? match_count - 1 : 1)) % match_count;
@@ -842,6 +976,7 @@ static void press(uint32_t key) {
     }
   }
   if (changed) {
+    history_index = -1;
     find_matches();
     draw();
   }
@@ -990,6 +1125,7 @@ int main(void) {
     logo_face = NULL;
   read_colors();
   read_apps();
+  read_history();
   find_matches();
 
   xkb = xkb_context_new(XKB_CONTEXT_NO_FLAGS);

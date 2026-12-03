@@ -2,7 +2,7 @@
 
 An app launcher that costs next to nothing, for Omarchy's Tiny (`omarchy system tiny on`), where Hyprland runs without the shell. Super+Space lays one empty bar over the status bar: type, and the best match's name completes in faint text after what you typed, with the other matches beside it.
 
-Enter starts the selected app, Tab completes it, the arrow keys step through the matches, Backspace and Ctrl+Backspace delete a character or a word, Ctrl+U clears, and Esc closes. Running it again while it's open closes it, so one key both opens and closes it, and it closes when it loses the keyboard.
+Enter starts the selected app, Tab completes it, the left and right arrow keys step through the matches, the up and down arrow keys step through the last 25 launches, Backspace and Ctrl+Backspace delete a character or a word, Ctrl+U clears, and Esc closes. Running it again while it's open closes it, so one key both opens and closes it, and it closes when it loses the keyboard.
 
 The apps are the desktop entries the Omarchy launcher lists, minus `default/omarchy/launcher.hides`, in the session's language, matched on their name, generic name, keywords and id. They start as the Omarchy launcher starts them: `uwsm-app -- gtk-launch`, and `omarchy-launch-tui` for an app run in a terminal.
 
