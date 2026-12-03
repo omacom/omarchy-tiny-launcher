@@ -550,10 +550,13 @@ static void complete(bool space) {
   find_matches();
 }
 
-// Runs what's typed as an omarchy command, on its own like an app.
+// Runs what's typed as an omarchy command, opening a terminal only if it
+// writes output, asks for input, or fails.
 static void run_command(void) {
-  char line[sizeof query + 16];
-  snprintf(line, sizeof line, "exec omarchy %s", query);
+  char line[sizeof query + 128];
+  snprintf(line, sizeof line,
+           "if command -v omarchy-cmd-run >/dev/null; then set -- omarchy-cmd-run --; else set --; fi; exec \"$@\" omarchy %s",
+           query);
   run((char *[]){"sh", "-c", line, NULL});
 }
 
