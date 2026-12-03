@@ -1,6 +1,6 @@
 // A tiny launcher for Omarchy's Tiny: one bar laid over the status bar, where
-// typing picks an app, a system action (Reboot, Shutdown, ...) or an omarchy
-// command, its name completes in faint text, and the other matches follow.
+// typing picks an app or an omarchy command, its name completes in faint text,
+// and the other matches follow.
 // Tab completes, Enter starts or runs it, Esc closes.
 //
 // Usage: omarchy-tiny-launcher
@@ -170,7 +170,6 @@ struct app {
   char *name;    // in the session's language when the entry has it
   char *search;  // name, generic name, keywords and id, lowercased
   char *exec;    // only for entries run in a terminal
-  const char *action;  // a system action's command, in place of an entry
   bool hidden;
   bool word;     // a word of an omarchy command, completed rather than run
   int score;
@@ -362,29 +361,6 @@ static void read_apps(void) {
   }
 }
 
-// Tiny has no menu, so the bar also leaves the session: the System menu's
-// rows, by its labels, and the way back to the desktop.
-static void add_system_actions(void) {
-  static const struct {
-    const char *name, *words, *command;
-  } actions[] = {
-      {"Reboot", "restart", "omarchy-system reboot"},
-      {"Shutdown", "power off", "omarchy-system shutdown"},
-      {"Logout", "sign out log out", "omarchy-system logout"},
-      {"Leave Tiny", "desktop", "omarchy-system-reboot-tiny off"},
-  };
-  for (size_t i = 0; i < sizeof actions / sizeof *actions; i++) {
-    struct app *a = new_app();
-    if (!a)
-      return;
-    *a = (struct app){.id = (char *)actions[i].command, .name = (char *)actions[i].name, .action = actions[i].command};
-    if (asprintf(&a->search, "%s %s", actions[i].name, actions[i].words) < 0)
-      a->hidden = true;
-    else
-      lowercase(a->search);
-  }
-}
-
 // --- Matching ----------------------------------------------------------------
 
 static char query[256];
@@ -398,7 +374,7 @@ static bool stepped;  // the selection was moved with the arrows or Shift+Tab
 
 // Whether Enter takes the selected match. In a command, only one the word
 // being typed begins or that was stepped to: with nothing typed, Enter runs
-// the command as it stands (`system reboot tiny`, not its first offer, off).
+// the command as it stands (`system tiny`, not its first offer, on).
 static bool picking(void) {
   return match_count && (!command || *completing || stepped);
 }
@@ -582,9 +558,7 @@ static void run_command(void) {
 }
 
 static void launch(const struct app *a) {
-  if (a->action) {
-    run((char *[]){"sh", "-c", (char *)a->action, NULL});
-  } else if (a->exec) {
+  if (a->exec) {
     // A terminal app goes through Omarchy's TUI launcher, as from the Omarchy
     // launcher, with the field codes left for a launcher dropped.
     char command[4096] = "exec omarchy-launch-tui";
@@ -807,8 +781,7 @@ static void press(uint32_t key) {
     return;
   case XKB_KEY_Return:
   case XKB_KEY_KP_Enter:
-    // An omarchy command runs as typed, its last word completed; an app or a
-    // system action starts.
+    // An omarchy command runs as typed, its last word completed; an app starts.
     if (command || (match_count && matches[selected]->word)) {
       if (picking())
         complete(false);
@@ -1014,7 +987,6 @@ int main(void) {
     logo_face = NULL;
   read_colors();
   read_apps();
-  add_system_actions();
   find_matches();
 
   xkb = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
