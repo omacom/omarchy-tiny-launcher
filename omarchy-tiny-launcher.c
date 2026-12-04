@@ -30,6 +30,7 @@
 #include <strings.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/timerfd.h>
 #include <sys/un.h>
 #include <sys/wait.h>
@@ -48,6 +49,7 @@
 #define LOGO_SLOT 27
 #define LABEL_MARGIN 8.5
 #define MATCH_GAP 24  // between the input and the matches, and between matches
+#define HISTORY_MAX 25
 
 #define LOGO 0xe900
 
@@ -550,10 +552,13 @@ static void complete(bool space) {
   find_matches();
 }
 
-// Runs what's typed as an omarchy command, on its own like an app.
+// Runs what's typed as an omarchy command, opening a terminal only if it
+// writes output, asks for input, or fails.
 static void run_command(void) {
-  char line[sizeof query + 16];
-  snprintf(line, sizeof line, "exec omarchy %s", query);
+  char line[sizeof query + 128];
+  snprintf(line, sizeof line,
+           "if command -v omarchy-cmd-run >/dev/null; then set -- omarchy-cmd-run --; else set --; fi; exec \"$@\" omarchy %s",
+           query);
   run((char *[]){"sh", "-c", line, NULL});
 }
 
@@ -745,6 +750,182 @@ static void draw(void) {
   wl_surface_commit(surface);
 }
 
+// --- History -----------------------------------------------------------------
+
+// The last 25 launches (most recent first), kept under XDG_STATE_HOME so Up
+// and Down recall them across openings. Apps also save their desktop id so
+// two entries sharing a display name stay distinct and recall the exact app.
+struct history_entry {
+  char text[sizeof query];
+  char app_id[256];
+};
+static struct history_entry history[HISTORY_MAX];
+static int history_count;
+static int history_index = -1;  // -1 when editing live input
+static char history_draft[sizeof query];
+
+static void mkdir_p(const char *path, mode_t mode) {
+  char buf[PATH_MAX];
+  snprintf(buf, sizeof buf, "%s", path);
+  for (char *p = buf + 1; *p; p++) {
+    if (*p == '/') {
+      *p = '\0';
+      mkdir(buf, mode);
+      *p = '/';
+    }
+  }
+  mkdir(buf, mode);
+}
+
+static bool history_path(char *out, size_t size, bool create_dirs) {
+  const char *state = getenv("XDG_STATE_HOME");
+  char dir[PATH_MAX];
+  if (state && state[0]) {
+    snprintf(dir, sizeof dir, "%s/omarchy", state);
+  } else {
+    const char *home = getenv("HOME");
+    if (!home || !home[0])
+      return false;
+    snprintf(dir, sizeof dir, "%s/.local/state/omarchy", home);
+  }
+  if (create_dirs)
+    mkdir_p(dir, 0755);
+  snprintf(out, size, "%s/tiny-launcher-history", dir);
+  return true;
+}
+
+static void read_history(void) {
+  char path[PATH_MAX];
+  if (!history_path(path, sizeof path, false))
+    return;
+  char *text = read_file(path);
+  if (!text)
+    return;
+  for (char *line = strtok(text, "\n"); line && history_count < HISTORY_MAX; line = strtok(NULL, "\n")) {
+    line[strcspn(line, "\r")] = '\0';
+    if (!line[0])
+      continue;
+    struct history_entry *e = &history[history_count];
+    *e = (struct history_entry){0};
+    if (strncmp(line, "a\t", 2) == 0) {
+      char *id = line + 2;
+      char *name = strchr(id, '\t');
+      if (!name || !name[1])
+        continue;
+      *name++ = '\0';
+      snprintf(e->app_id, sizeof e->app_id, "%s", id);
+      snprintf(e->text, sizeof e->text, "%s", name);
+    } else if (strncmp(line, "c\t", 2) == 0) {
+      if (!line[2])
+        continue;
+      snprintf(e->text, sizeof e->text, "%s", line + 2);
+    } else {
+      snprintf(e->text, sizeof e->text, "%s", line);
+    }
+    history_count++;
+  }
+  free(text);
+}
+
+static void record_history(const char *raw, const char *app_id) {
+  if (!raw)
+    return;
+  struct history_entry entry = {0};
+  snprintf(entry.text, sizeof entry.text, "%s", raw);
+  size_t len = strlen(entry.text);
+  while (len > 0 && entry.text[len - 1] == ' ')
+    entry.text[--len] = '\0';
+  if (!entry.text[0])
+    return;
+  if (app_id && app_id[0])
+    snprintf(entry.app_id, sizeof entry.app_id, "%s", app_id);
+
+  // Move an existing identical entry to the front instead of duplicating it.
+  int existing = -1;
+  for (int i = 0; i < history_count; i++) {
+    if (strcmp(history[i].app_id, entry.app_id) == 0 && strcmp(history[i].text, entry.text) == 0) {
+      existing = i;
+      break;
+    }
+  }
+  int move_count = existing >= 0 ? existing : (history_count < HISTORY_MAX ? history_count : HISTORY_MAX - 1);
+  for (int i = move_count; i > 0; i--)
+    history[i] = history[i - 1];
+  history[0] = entry;
+  if (existing < 0 && history_count < HISTORY_MAX)
+    history_count++;
+
+  char path[PATH_MAX], tmp[PATH_MAX];
+  if (!history_path(path, sizeof path, true))
+    return;
+  snprintf(tmp, sizeof tmp, "%s.tmp.%ld", path, (long)getpid());
+  int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+  if (fd < 0)
+    return;
+  FILE *f = fdopen(fd, "w");
+  if (!f) {
+    close(fd);
+    unlink(tmp);
+    return;
+  }
+  for (int i = 0; i < history_count; i++) {
+    if (history[i].app_id[0])
+      fprintf(f, "a\t%s\t%s\n", history[i].app_id, history[i].text);
+    else
+      fprintf(f, "c\t%s\n", history[i].text);
+  }
+  if (fclose(f) == 0)
+    rename(tmp, path);
+  else
+    unlink(tmp);
+}
+
+static void apply_history_entry(const struct history_entry *e) {
+  snprintf(query, sizeof query, "%s", e->text);
+  find_matches();
+  if (e->app_id[0]) {
+    for (int i = 0; i < match_count; i++) {
+      if (!matches[i]->word && matches[i]->id && strcmp(matches[i]->id, e->app_id) == 0) {
+        selected = i;
+        if (i > 0)
+          stepped = true;
+        break;
+      }
+    }
+  }
+  draw();
+}
+
+static void step_history(bool older) {
+  if (!history_count)
+    return;
+  if (history_index < 0)
+    snprintf(history_draft, sizeof history_draft, "%s", query);
+  size_t prefix = strlen(history_draft);
+
+  if (older) {
+    for (int i = history_index + 1; i < history_count; i++) {
+      if (!prefix || strncasecmp(history[i].text, history_draft, prefix) == 0) {
+        history_index = i;
+        apply_history_entry(&history[i]);
+        return;
+      }
+    }
+  } else if (history_index >= 0) {
+    for (int i = history_index - 1; i >= 0; i--) {
+      if (!prefix || strncasecmp(history[i].text, history_draft, prefix) == 0) {
+        history_index = i;
+        apply_history_entry(&history[i]);
+        return;
+      }
+    }
+    history_index = -1;
+    snprintf(query, sizeof query, "%s", history_draft);
+    find_matches();
+    draw();
+  }
+}
+
 // --- Keys --------------------------------------------------------------------
 
 static struct xkb_context *xkb;
@@ -785,28 +966,35 @@ static void press(uint32_t key) {
     if (command || (match_count && matches[selected]->word)) {
       if (picking())
         complete(false);
+      record_history(query, NULL);
       run_command();
     } else if (match_count) {
+      record_history(matches[selected]->name, matches[selected]->id);
       launch(matches[selected]);
     } else {
       return;
     }
     running = false;
     return;
+  case XKB_KEY_Up:
+    step_history(true);
+    return;
+  case XKB_KEY_Down:
+    step_history(false);
+    return;
   case XKB_KEY_Tab:
     if (!shift) {
+      history_index = -1;
       complete(true);
       draw();
       return;
     }
     // fall through: Shift+Tab steps back
   case XKB_KEY_ISO_Left_Tab:
-  case XKB_KEY_Down:
   case XKB_KEY_Right:
-  case XKB_KEY_Up:
   case XKB_KEY_Left:
     if (match_count) {
-      bool back = sym == XKB_KEY_Up || sym == XKB_KEY_Left || sym == XKB_KEY_ISO_Left_Tab || (sym == XKB_KEY_Tab && shift);
+      bool back = sym == XKB_KEY_Left || sym == XKB_KEY_ISO_Left_Tab || (sym == XKB_KEY_Tab && shift);
       // The first step only shows the selection when none was showing.
       if (picking())
         selected = (selected + (back ? match_count - 1 : 1)) % match_count;
@@ -839,6 +1027,7 @@ static void press(uint32_t key) {
     }
   }
   if (changed) {
+    history_index = -1;
     find_matches();
     draw();
   }
@@ -987,6 +1176,7 @@ int main(void) {
     logo_face = NULL;
   read_colors();
   read_apps();
+  read_history();
   find_matches();
 
   xkb = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
