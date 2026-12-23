@@ -150,7 +150,7 @@ static void read_colors(void) {
   char *text = read_file(path);
   if (!text)
     return;
-  for (char *line = strtok(text, "\n"); line; line = strtok(NULL, "\n")) {
+  for (char *rest, *line = strtok_r(text, "\n", &rest); line; line = strtok_r(NULL, "\n", &rest)) {
     char key[32];
     unsigned rgb;
     if (sscanf(line, " %31[a-z_] = \"#%6x\"", key, &rgb) != 2)
@@ -199,7 +199,7 @@ static struct app *app_by_id(const char *id) {
 static bool names_desktop(const char *list) {
   char names[256], copy[512];
   snprintf(names, sizeof names, "%s", desktops);
-  for (char *d = strtok(names, ":"); d; d = strtok(NULL, ":")) {
+  for (char *rest, *d = strtok_r(names, ":", &rest); d; d = strtok_r(NULL, ":", &rest)) {
     snprintf(copy, sizeof copy, ";%s;", list);
     char needle[80];
     snprintf(needle, sizeof needle, ";%s;", d);
@@ -230,7 +230,7 @@ static void read_entry(const char *path, const char *id) {
   char key_full[48], key_short[48];
   snprintf(key_full, sizeof key_full, "Name[%s]", lang_full);
   snprintf(key_short, sizeof key_short, "Name[%s]", lang_short);
-  for (char *line = strtok(text, "\n"); line; line = strtok(NULL, "\n")) {
+  for (char *rest, *line = strtok_r(text, "\n", &rest); line; line = strtok_r(NULL, "\n", &rest)) {
     line[strcspn(line, "\r")] = '\0';
     if (line[0] == '[') {
       in_entry = strcmp(line, "[Desktop Entry]") == 0;
@@ -340,7 +340,7 @@ static void read_apps(void) {
     snprintf(dir, sizeof dir, "%s/.local/share/applications", home ? home : "");
   read_entries(dir, "");
   char *dirs = strdup(data_dirs && data_dirs[0] ? data_dirs : "/usr/local/share:/usr/share");
-  for (char *d = dirs ? strtok(dirs, ":") : NULL; d; d = strtok(NULL, ":")) {
+  for (char *rest, *d = dirs ? strtok_r(dirs, ":", &rest) : NULL; d; d = strtok_r(NULL, ":", &rest)) {
     snprintf(dir, sizeof dir, "%s/applications", d);
     read_entries(dir, "");
   }
@@ -351,7 +351,7 @@ static void read_apps(void) {
   if (omarchy) {
     snprintf(dir, sizeof dir, "%s/default/omarchy/launcher.hides", omarchy);
     char *text = read_file(dir);
-    for (char *line = text ? strtok(text, "\n") : NULL; line; line = strtok(NULL, "\n")) {
+    for (char *rest, *line = text ? strtok_r(text, "\n", &rest) : NULL; line; line = strtok_r(NULL, "\n", &rest)) {
       size_t length = strlen(line);
       if (length > 8 && strcmp(line + length - 8, ".desktop") == 0)
         line[length - 8] = '\0';
@@ -410,7 +410,7 @@ static void load_words(struct words *w, const char *context) {
   char copy[sizeof query], *argv[64] = {"omarchy-cmd-complete"};
   int argc = 1;
   snprintf(copy, sizeof copy, "%s", context);
-  for (char *word = strtok(copy, " "); word && argc < 62; word = strtok(NULL, " "))
+  for (char *rest, *word = strtok_r(copy, " ", &rest); word && argc < 62; word = strtok_r(NULL, " ", &rest))
     argv[argc++] = word;
   argv[argc++] = "";
   argv[argc] = NULL;
@@ -439,7 +439,7 @@ static void load_words(struct words *w, const char *context) {
   for (char *p = text; p && *p; p++)
     lines += *p == '\n';
   w->list = calloc(lines + 1, sizeof *w->list);
-  for (char *line = w->list && text ? strtok(text, "\n") : NULL; line; line = strtok(NULL, "\n")) {
+  for (char *rest, *line = w->list && text ? strtok_r(text, "\n", &rest) : NULL; line; line = strtok_r(NULL, "\n", &rest)) {
     struct app *a = &w->list[w->count];
     *a = (struct app){.name = strdup(line), .search = strdup(line), .word = true};
     if (a->name && a->search) {
@@ -465,7 +465,7 @@ static bool is_top_word(const char *word, size_t length) {
 static int score(const struct app *a, const char *q) {
   char terms[sizeof query];
   snprintf(terms, sizeof terms, "%s", q);
-  for (char *t = strtok(terms, " "); t; t = strtok(NULL, " "))
+  for (char *rest, *t = strtok_r(terms, " ", &rest); t; t = strtok_r(NULL, " ", &rest))
     if (!strstr(a->search, t))
       return -1;
   size_t length = strlen(q), name_length = strlen(a->name);
@@ -801,7 +801,7 @@ static void read_history(void) {
   char *text = read_file(path);
   if (!text)
     return;
-  for (char *line = strtok(text, "\n"); line && history_count < HISTORY_MAX; line = strtok(NULL, "\n")) {
+  for (char *rest, *line = strtok_r(text, "\n", &rest); line && history_count < HISTORY_MAX; line = strtok_r(NULL, "\n", &rest)) {
     line[strcspn(line, "\r")] = '\0';
     if (!line[0])
       continue;
