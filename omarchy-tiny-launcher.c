@@ -295,9 +295,11 @@ static void read_entries(const char *dir, const char *prefix) {
   DIR *d = opendir(dir);
   if (!d)
     return;
-  struct dirent **names;
+  struct dirent **names = NULL;
   int count = scandir(dir, &names, NULL, alphasort);
   closedir(d);
+  if (count < 0)
+    return;
   for (int i = 0; i < count; i++) {
     const char *n = names[i]->d_name;
     char path[PATH_MAX], id[PATH_MAX];
